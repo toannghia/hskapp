@@ -9,9 +9,13 @@ const must = ({ data, error }) => { if (error) throw error; return data; };
 const say = (el, text, bad) => { el.textContent = text; el.className = "fb " + (bad ? "bad" : "ok"); };
 const screen = (...kids) => view.replaceChildren(...kids.flat(Infinity).filter(Boolean));
 
+const IS_LOCAL_HOST = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|.*\.local$)/i.test(location.hostname);
+
 async function bootOnline() {
-  // Có máy chủ chạy trên máy (server.js) thì mặc định dùng chế độ trên máy; thêm ?online=1 để thử chế độ online.
-  HAS_LOCAL = await fetch("/api/lessons").then((r) => r.ok && (r.headers.get("content-type") || "").includes("json")).catch(() => false);
+  // Chỉ kiểm tra máy chủ cục bộ khi đang mở từ localhost / mạng LAN; trên Vercel bỏ qua ngay để khỏi mất 1 lượt gọi 404.
+  HAS_LOCAL = IS_LOCAL_HOST
+    ? await fetch("/api/lessons").then((r) => r.ok && (r.headers.get("content-type") || "").includes("json")).catch(() => false)
+    : false;
   const q = new URLSearchParams(location.search);
   // Ghi nhớ theo từng thẻ trình duyệt, để thẻ đang học ở chế độ trên máy không bị đổi theo.
   if (q.has("online")) sessionStorage.setItem("hsk5-mode", q.get("online") === "1" ? "online" : "local");
@@ -20,15 +24,25 @@ async function bootOnline() {
 
   screen(h("p", { class: "sub" }, "Đang kết nối…"));
   try {
-    await new Promise((ok, fail) => document.head.append(h("script", { src: SB_CDN, onload: ok, onerror: fail })));
+    if (!window.supabase) {
+      await new Promise((ok, fail) => document.head.append(h("script", { src: SB_CDN, onload: ok, onerror: fail })));
+    }
     sb = supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey, { auth: { flowType: "pkce", detectSessionInUrl: true, persistSession: true } });
     const session = must(await sb.auth.getSession()).session;
     if (!session) return loginScreen();
-    ME = must(await sb.from("profiles").select("*").eq("id", session.user.id).single());
-    const member = must(await sb.from("class_members").select("class_id").eq("user_id", ME.id).limit(1));
+    // Gộp tất cả truy vấn khởi động chạy song song trong 1 lượt mạng duy nhất.
+    const uid = session.user.id;
+    const [profile, member, progressRow, lessonMeta, cachedLessons] = await Promise.all([
+      sb.from("profiles").select("*").eq("id", uid).single().then(must),
+      sb.from("class_members").select("class_id").eq("user_id", uid).limit(1).then(must),
+      sb.from("progress").select("doc,rev").eq("user_id", uid).maybeSingle().then(must).catch(() => undefined),
+      sb.from("lessons").select("id,updated_at").order("id").then(must).catch(() => null),
+      lessonCache.getAll("online"),
+    ]);
+    ME = profile;
     drawAccount();
     if (ME.role === "student" && !member.length) return joinScreen();
-    useSupabase();
+    useSupabase({ progressRow, lessonMeta, cachedLessons });
     await start();
   } catch (e) {
     console.error(e);
@@ -146,10 +160,16 @@ async function adminUsers(body) {
 const randomPassword = () => { const set = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"; const r = crypto.getRandomValues(new Uint32Array(12)); return Array.from(r, (x) => set[x % set.length]).join(""); };
 
 // ---------- Thay nơi lưu dữ liệu bằng Supabase ----------
-function useSupabase() {
+function useSupabase(prefetched = {}) {
+  let firstProgress = prefetched.progressRow !== undefined ? prefetched.progressRow : undefined;
+  let firstMeta = prefetched.lessonMeta || null;
+  let firstCache = prefetched.cachedLessons || null;
   store.key = () => `hsk5-progress:${ME.id}`;
   store.get = async () => {
-    const row = must(await sb.from("progress").select("doc,rev").eq("user_id", ME.id).maybeSingle());
+    const row = firstProgress !== undefined
+      ? firstProgress
+      : must(await sb.from("progress").select("doc,rev").eq("user_id", ME.id).maybeSingle());
+    firstProgress = undefined;
     return { ...(row ? row.doc : {}), rev: row ? row.rev : 0 };
   };
   store.put = async (doc) => {
@@ -157,7 +177,29 @@ function useSupabase() {
     const res = must(await sb.rpc("save_progress", { p_doc: rest, p_rev: rev || 0 }));
     return res.conflict ? { conflict: { ...res.doc, rev: res.rev } } : { rev: res.rev };
   };
-  store.lessons = async () => must(await sb.from("lessons").select("id,data").order("id")).map((r) => ({ d: r.data, imgs: {} }));
+  // Chỉ tải các bài học chưa có trong IndexedDB hoặc có updated_at mới hơn (~2 KB thay vì tải lại 5.8 MB mỗi lần mở trang).
+  store.lessons = async () => {
+    const [meta, cached] = await Promise.all([
+      firstMeta ? Promise.resolve(firstMeta) : sb.from("lessons").select("id,updated_at").order("id").then(must),
+      firstCache ? Promise.resolve(firstCache) : lessonCache.getAll("online"),
+    ]);
+    firstMeta = null;
+    firstCache = null;
+    const staleIds = meta.filter((m) => { const c = cached.get(m.id); return !c || c.stamp !== (m.updated_at || ""); }).map((m) => m.id);
+    if (staleIds.length) {
+      // Chia thành từng nhóm 12 bài chạy song song để lần tải đầu nhanh hơn và tránh nghẽn một truy vấn quá lớn.
+      const chunks = [];
+      for (let i = 0; i < staleIds.length; i += 12) chunks.push(staleIds.slice(i, i + 12));
+      const fetched = (await Promise.all(
+        chunks.map((ids) => sb.from("lessons").select("id,data,updated_at").in("id", ids).then(must))
+      )).flat();
+      const fresh = fetched.map((r) => ({ id: r.id, stamp: r.updated_at || "", d: r.data, imgs: {} }));
+      for (const r of fresh) cached.set(r.id, r);
+      lessonCache.putMany("online", fresh);
+    }
+    lessonCache.prune("online", meta.map((m) => m.id));
+    return meta.map((m) => ({ d: cached.get(m.id).d, imgs: {} }));
+  };
   // Âm thanh nằm trong kho riêng tư: mỗi lần mở trang xin một đường dẫn tạm có hạn 6 giờ.
   store.url = async (path) => {
     const { data } = await sb.storage.from("media").createSignedUrl(path, 21600);

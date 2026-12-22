@@ -6,6 +6,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const zlib = require("zlib");
 
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT) || 5175;
@@ -19,9 +20,20 @@ const TYPES = {
   ".svg": "image/svg+xml", ".webp": "image/webp",
 };
 
-function send(res, code, body, type = "application/json; charset=utf-8") {
-  res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store" });
-  res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
+const COMPRESSIBLE = /text\/|javascript|json|svg/;
+function send(res, code, body, type = "application/json; charset=utf-8", req = null) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
+  const canGz = req && /\bgzip\b/.test(req.headers["accept-encoding"] || "") && COMPRESSIBLE.test(type) && buf.length > 1024;
+  if (canGz) {
+    zlib.gzip(buf, (err, gz) => {
+      if (err) { res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store" }); return res.end(buf); }
+      res.writeHead(code, { "Content-Type": type, "Content-Encoding": "gzip", "Vary": "Accept-Encoding", "Cache-Control": "no-store", "Content-Length": gz.length });
+      res.end(gz);
+    });
+    return;
+  }
+  res.writeHead(code, { "Content-Type": type, "Cache-Control": "no-store", "Content-Length": buf.length });
+  res.end(buf);
 }
 
 function readProgress() {
@@ -57,11 +69,23 @@ function readBackup(name) {
   try { return JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, name), "utf8")); } catch { return null; }
 }
 
+// Nhớ danh sách bài học trong RAM theo thời điểm sửa tệp để không phải đọc lại 5.8 MB JSON mỗi lần mở trang.
+const lessonMetaCache = new Map();
 function listLessons() {
   const dir = path.join(ROOT, "data", "lessons");
   return fs.readdirSync(dir).filter((f) => /^\d+\.json$/.test(f)).sort().map((f) => {
-    const d = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
-    return { id: d.id, title: d.title, words: d.vocab.length, exercises: d.exercises.length };
+    const file = path.join(dir, f);
+    const mtime = Math.floor(fs.statSync(file).mtimeMs);
+    const idNum = Number(f.slice(0, -5));
+    let imgMtime = 0;
+    try { imgMtime = Math.floor(fs.statSync(path.join(ROOT, "data", "images", String(idNum).padStart(2, "0"))).mtimeMs); } catch {}
+    const stamp = `${mtime}-${imgMtime}`;
+    const cached = lessonMetaCache.get(f);
+    if (cached && cached.mtime === stamp) return cached;
+    const d = JSON.parse(fs.readFileSync(file, "utf8"));
+    const meta = { id: d.id, title: d.title, words: d.vocab.length, exercises: d.exercises.length, mtime: stamp };
+    lessonMetaCache.set(f, meta);
+    return meta;
   });
 }
 
@@ -112,6 +136,11 @@ function serveFile(req, res, file) {
         "Content-Range": `bytes ${start}-${end}/${st.size}` });
       return fs.createReadStream(file, { start, end }).pipe(res);
     }
+    const canGz = /\bgzip\b/.test(req.headers["accept-encoding"] || "") && COMPRESSIBLE.test(type) && st.size > 1024;
+    if (canGz) {
+      res.writeHead(200, { "Content-Type": type, "Content-Encoding": "gzip", "Vary": "Accept-Encoding", "Cache-Control": "no-store" });
+      return fs.createReadStream(file).pipe(zlib.createGzip()).pipe(res);
+    }
     res.writeHead(200, { "Content-Type": type, "Content-Length": st.size, "Accept-Ranges": "bytes",
       "Cache-Control": type.startsWith("audio") || type.startsWith("image") ? "max-age=86400" : "no-store" });
     fs.createReadStream(file).pipe(res);
@@ -122,7 +151,7 @@ http.createServer((req, res) => {
   let pathname;
   try { pathname = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch { return send(res, 400, { error: "bad url" }); }
 
-  if (pathname === "/api/lessons") return send(res, 200, listLessons());
+  if (pathname === "/api/lessons") return send(res, 200, listLessons(), undefined, req);
   const img = pathname.match(/^\/api\/images\/(\d+)$/);
   if (img) return send(res, 200, listImages(img[1]));
   if (pathname === "/api/tts") {

@@ -53,6 +53,69 @@ function merge(mine, theirs) {
 
 function setSync(text, err) { const el = $("#sync"); el.textContent = text; el.className = err ? "err" : ""; }
 
+// Bộ nhớ đệm IndexedDB cho nội dung bài học (~5.8 MB): chỉ tải lại bài nào đã thay đổi.
+const lessonCache = (() => {
+  let dbp = null;
+  const open = () => {
+    if (!("indexedDB" in window)) return Promise.resolve(null);
+    return (dbp = dbp || new Promise((res) => {
+      try {
+        const req = indexedDB.open("hsk5-cache", 1);
+        req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains("lessons")) req.result.createObjectStore("lessons", { keyPath: "k" }); };
+        req.onsuccess = () => res(req.result);
+        req.onerror = () => res(null);
+      } catch { res(null); }
+    }));
+  };
+  return {
+    async getAll(ns) {
+      const map = new Map();
+      const db = await open();
+      if (!db) return map;
+      return new Promise((res) => {
+        try {
+          const tx = db.transaction("lessons", "readonly"), cur = tx.objectStore("lessons").getAll();
+          cur.onsuccess = () => {
+            for (const r of cur.result || []) if (r.ns === ns) map.set(r.id, r);
+            res(map);
+          };
+          cur.onerror = () => res(map);
+        } catch { res(map); }
+      });
+    },
+    async putMany(ns, rows) {
+      if (!rows.length) return;
+      const db = await open();
+      if (!db) return;
+      return new Promise((res) => {
+        try {
+          const tx = db.transaction("lessons", "readwrite"), st = tx.objectStore("lessons");
+          for (const r of rows) st.put({ k: `${ns}:${r.id}`, ns, id: r.id, stamp: r.stamp, d: r.d, imgs: r.imgs || {} });
+          tx.oncomplete = () => res();
+          tx.onerror = () => res();
+        } catch { res(); }
+      });
+    },
+    async prune(ns, keepIds) {
+      const db = await open();
+      if (!db) return;
+      return new Promise((res) => {
+        try {
+          const keep = new Set(keepIds);
+          const tx = db.transaction("lessons", "readwrite"), st = tx.objectStore("lessons"), cur = st.getAllKeys();
+          cur.onsuccess = () => {
+            for (const k of cur.result || []) {
+              if (typeof k === "string" && k.startsWith(ns + ":") && !keep.has(Number(k.slice(ns.length + 1)))) st.delete(k);
+            }
+          };
+          tx.oncomplete = () => res();
+          tx.onerror = () => res();
+        } catch { res(); }
+      });
+    },
+  };
+})();
+
 // Nơi lưu dữ liệu. Mặc định là máy chủ chạy trên máy (server.js); bản online thay các hàm này bằng Supabase.
 const store = {
   key: () => LOCAL,
@@ -64,11 +127,23 @@ const store = {
     throw new Error(res.status);
   },
   async lessons() {
-    const list = await (await fetch("/api/lessons")).json();
-    return Promise.all(list.map(async (m) => ({
-      d: await fetch(`/data/lessons/${pad(m.id)}.json`).then((r) => r.json()),
-      imgs: await fetch(`/api/images/${m.id}`).then((r) => r.json()).catch(() => ({})),
-    })));
+    const [list, cached] = await Promise.all([
+      fetch("/api/lessons").then((r) => r.json()),
+      lessonCache.getAll("local"),
+    ]);
+    const stale = list.filter((m) => { const c = cached.get(m.id); return !c || !m.mtime || c.stamp !== String(m.mtime); });
+    if (stale.length) {
+      const fresh = await Promise.all(stale.map(async (m) => ({
+        id: m.id,
+        stamp: String(m.mtime || ""),
+        d: await fetch(`/data/lessons/${pad(m.id)}.json`).then((r) => r.json()),
+        imgs: await fetch(`/api/images/${m.id}`).then((r) => r.json()).catch(() => ({})),
+      })));
+      for (const r of fresh) cached.set(r.id, r);
+      lessonCache.putMany("local", fresh);
+    }
+    lessonCache.prune("local", list.map((m) => m.id));
+    return list.map((m) => { const r = cached.get(m.id); return { d: r.d, imgs: r.imgs || {} }; });
   },
   async url(path) { return "/" + path; },
   async backups() {
@@ -1630,4 +1705,6 @@ async function start() {
   catch (e) { console.error(e); view.replaceChildren(h("div", { class: "card" }, "Không tải được dữ liệu. Hãy kiểm tra kết nối rồi tải lại trang.")); }
 }
 // online.js quyết định chạy ở chế độ trên máy hay online rồi gọi start().
-window.addEventListener("load", () => (typeof bootOnline === "function" ? bootOnline() : start()));
+const bootApp = () => (typeof bootOnline === "function" ? bootOnline() : start());
+if (document.readyState === "loading") window.addEventListener("DOMContentLoaded", bootApp);
+else bootApp();
