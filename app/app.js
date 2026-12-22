@@ -397,6 +397,7 @@ route(/^$/, () => {
       h("button", { class: "btn pri big", disabled: !(due.length + fresh.length), onclick: () => go("#/study/due/mix") },
         due.length + fresh.length ? `Bắt đầu ôn (${due.length + fresh.length} thẻ)` : "Hôm nay đã ôn xong"),
       due.length + fresh.length ? h("a", { class: "btn", href: "#/study/due/flash", title: "Ôn tất cả bằng thẻ lật, tự chấm" }, "Chỉ thẻ lật") : null,
+      due.length + fresh.length ? h("a", { class: "btn", href: "#/study/due/auto", title: "Tự đọc, tự lật, tự chuyển thẻ" }, "Thẻ lật tự động") : null,
       h("span", { class: "sub" }, `Đã học ${items.filter((i) => P.cards[i.id]).length}/${items.length} từ · `,
         h("label", {}, "từ mới mỗi ngày ",
           h("select", { onchange: (e) => { P.settings.newPerDay = Number(e.target.value); save(); render(); } },
@@ -1090,12 +1091,70 @@ route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
     draw();
     speak(zh);
   }
+  const flashCfg = () => (P.settings.flash = { size: "md", stroke: false, ...P.settings.flash });
+  // Hiển thị chữ Hán trên thẻ lật: chữ thường / to / rất to, hoặc ô vẽ thứ tự nét viết trực tiếp.
+  function makeFlashHanzi(it, f) {
+    const chars = [...it.hanzi].filter((c) => /[\u4e00-\u9fff]/.test(c));
+    if (!f.stroke || !chars.length || typeof loadWriter !== "function") return h("div", { class: "big" }, it.hanzi);
+    const px = f.size === "xl" ? 176 : f.size === "lg" ? 140 : 108;
+    const row = h("div", { class: "flash-strokes" });
+    const status = h("div", { class: "sub" }, "Đang tải nét viết…");
+    const writers = [];
+    let animSeq = 0;
+    const playAll = async (e) => {
+      if (e) e.stopPropagation();
+      const me = ++animSeq;
+      for (const w of writers) {
+        if (me !== animSeq || !row.isConnected) return;
+        await new Promise((res) => w.animateCharacter({ onComplete: res }));
+      }
+    };
+    const writeHref = it.lesson && it.n ? `#/write/${it.lesson}/${it.n}` : `#/write/w/${encodeURIComponent(it.hanzi)}`;
+    const wrap = h("div", { class: "flash-strokes-wrap" },
+      row,
+      h("div", { class: "row", style: "justify-content:center;margin-top:8px" },
+        h("button", { class: "btn mini", onclick: playAll }, "↻ Xem lại nét"),
+        h("a", { class: "btn mini", href: writeHref, onclick: (e) => e.stopPropagation() }, "✍ Tập viết")),
+      status);
+    loadWriter().then(() => {
+      if (!row.isConnected) return;
+      status.textContent = "";
+      chars.forEach((c) => {
+        const box = h("div", { class: "flash-char", style: `width:${px}px;height:${px}px`, title: "Bấm để xem lại nét viết" });
+        row.append(box);
+        const w = HanziWriter.create(box, c, {
+          width: px, height: px, padding: 6, showOutline: true,
+          strokeColor: cssVar("--stroke"), radicalColor: cssVar("--radical"), outlineColor: cssVar("--line"),
+          strokeAnimationSpeed: 1, delayBetweenStrokes: 200,
+          onLoadCharDataError: () => { box.textContent = c; box.classList.add("fallback"); },
+        });
+        box.addEventListener("click", (e) => { e.stopPropagation(); animSeq++; w.animateCharacter(); });
+        writers.push(w);
+      });
+      setTimeout(() => playAll(), 200);
+    }).catch(() => {
+      if (!wrap.isConnected) return;
+      wrap.replaceChildren(h("div", { class: "big" }, it.hanzi), h("div", { class: "sub" }, "Cần có mạng để hiển thị nét viết."));
+    });
+    return wrap;
+  }
+  function flashTools(onChange, extraBtn) {
+    const f = flashCfg();
+    return h("div", { class: "row flash-tools" },
+      h("label", { class: "sub" }, "Cỡ chữ ",
+        h("select", { onchange: (e) => { f.size = e.target.value; save(); onChange(); } },
+          [["md", "Thường"], ["lg", "To"], ["xl", "Rất to"]].map(([v, t]) => h("option", { value: v, selected: f.size === v }, t)))),
+      h("button", { class: "btn mini" + (f.stroke ? " on" : ""), onclick: () => { f.stroke = !f.stroke; save(); onChange(); } },
+        f.stroke ? "✍ Đang hiện cách viết" : "✍ Hiện cách viết"),
+      extraBtn || null);
+  }
   // Thẻ lật tự động: tự đọc, tự lật, tự sang từ kế tiếp theo số giây đã chọn. Chỉ để xem và nghe nên không tính vào lịch ôn.
   function autoplay() {
     const o = P.settings.auto = { sec: 3, front: "han", ex: true, loop: false, ...P.settings.auto };
     // Trang có thể vẽ lại giữa chừng (đồng bộ từ máy khác), nên nhớ từ đang xem để chạy tiếp.
     let i = Math.max(0, autoPos.scope === scope ? queue.findIndex((x) => x.id === autoPos.id) : 0);
     let open = false, paused = false, run = 0, lock = null;
+    let hanCache = { key: "", el: null };
     const it = () => queue[i];
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const keepAwake = async (on) => {
@@ -1145,13 +1204,23 @@ route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
       list.map(([v, t]) => h("option", { value: String(v), selected: o[key] === v }, t))));
     function draw() {
       const x = it(), again = P.relearn && P.relearn[x.id] && !P.relearn[x.id].done;
+      const f = flashCfg();
       autoPos = { scope, id: x.id };
-      const han = h("div", { class: "big" }, x.hanzi), vi = h("div", { class: "vi" }, x.emoji ? x.emoji + " " : "", x.vi);
       const front = o.front === "han";
+      const showHan = open || front;
+      let han = null;
+      if (showHan) {
+        const key = `${x.id}:${f.size}:${f.stroke}`;
+        if (hanCache.key !== key) hanCache = { key, el: makeFlashHanzi(x, f) };
+        han = hanCache.el;
+      }
+      const vi = h("div", { class: "vi" }, x.emoji ? x.emoji + " " : "", x.vi);
       stage.replaceChildren(
         h("div", { class: "row sub", style: "justify-content:space-between" }, h("span", {}, name()), h("span", {}, `${i + 1}/${queue.length}`)),
-        h("div", { class: "card flash auto", onclick: flip },
-          open || front ? han : vi,
+        flashTools(() => { hanCache = { key: "", el: null }; draw(); },
+          h("button", { class: "btn mini", onclick: () => go(`#/study/${scope}/flash`) }, "✋ Chuyển sang lật tay")),
+        h("div", { class: `card flash auto sz-${f.size}`, onclick: flip },
+          showHan ? han : vi,
           open ? [h("div", { class: "py" }, x.pinyin), vi, x.pos ? h("span", { class: "tag" }, x.pos) : null, exampleView(x, 1)] : null),
         h("div", { class: "autobar" },
           h("button", { class: "btn", title: "Từ trước", onclick: () => move(-1) }, "‹ Trước"),
@@ -1178,11 +1247,18 @@ route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
   }
   function flash(it) {
     let open = false;
+    let hanCache = { key: "", el: null };
     const card = P.cards[it.id];
     const draw = () => {
-      stage.replaceChildren(head(),
-        h("div", { class: "card flash", onclick: () => { if (!open) { open = true; draw(); } } },
-          h("div", { class: "big" }, it.hanzi),
+      const f = flashCfg();
+      const key = `${it.id}:${f.size}:${f.stroke}`;
+      if (hanCache.key !== key) hanCache = { key, el: makeFlashHanzi(it, f) };
+      stage.replaceChildren(
+        head(),
+        flashTools(() => { hanCache = { key: "", el: null }; draw(); },
+          !mix ? h("button", { class: "btn mini", onclick: () => { autoPos = { scope, id: it.id }; go(`#/study/${scope}/auto`); } }, "▶ Tự động") : null),
+        h("div", { class: `card flash sz-${f.size}`, onclick: () => { if (!open) { open = true; draw(); } } },
+          hanCache.el,
           open ? [h("div", { class: "py" }, it.pinyin), h("div", { class: "vi" }, it.emoji ? it.emoji + " " : "", it.vi),
             it.pos ? h("span", { class: "tag" }, it.pos) : null, it.img ? picture(it) : null, exampleView(it)]
             : h("div", { class: "sub" }, card ? "Bấm để xem nghĩa" : "Từ mới · bấm để xem nghĩa"),
@@ -1192,6 +1268,7 @@ route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
           : h("button", { class: "btn pri big", style: "width:100%", onclick: () => { open = true; draw(); } }, "Lật thẻ"));
     };
     document.onkeydown = (e) => {
+      if (e.target.closest && e.target.closest("select, input, button, a")) return;
       if (!open && (e.key === " " || e.key === "Enter")) { e.preventDefault(); open = true; draw(); }
       else if (open && "1234".includes(e.key)) done(it, Number(e.key) - 1);
     };

@@ -259,3 +259,16 @@ table.cmp.zh td { font-size: 18px; } .drillhead { margin: 4px 0 8px; padding-top
 .word .wmean { margin-left: 53px; } .word.nodot .wmean { margin-left: 34px; }
 /* Thẻ lật tự động: chiều cao cố định để nút không nhảy mỗi lần lật */
 .flash.auto { min-height: 340px; } .autobar { display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 8px; } .autobar .btn { min-height: 52px; }
+/* Tùy chọn thẻ lật: cỡ chữ to / rất to và ô hiển thị thứ tự nét viết trực tiếp */
+.flash-tools { justify-content: flex-end; margin-top: 8px; gap: 8px; }
+.flash.sz-lg .big { font-size: clamp(76px, 19vw, 108px); line-height: 1.15; }
+.flash.sz-xl .big { font-size: clamp(96px, 26vw, 148px); line-height: 1.1; }
+.flash.sz-lg .py, .flash.sz-xl .py { font-size: 26px; }
+.flash.sz-lg .vi, .flash.sz-xl .vi { font-size: 24px; }
+.flash-strokes-wrap { width: 100%; display: flex; flex-direction: column; align-items: center; }
+.flash-strokes { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+.flash-char { border: 1px solid var(--line); border-radius: 12px; background: var(--bg); cursor: pointer; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background-image: linear-gradient(var(--line), var(--line)), linear-gradient(var(--line), var(--line));
+  background-size: 100% 1px, 1px 100%; background-position: center, center; background-repeat: no-repeat; }
+.flash-char.fallback { font-family: var(--han); font-size: 56px; }
