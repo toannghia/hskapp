@@ -163,6 +163,14 @@ function useSupabase() {
     const { data } = await sb.storage.from("media").createSignedUrl(path, 21600);
     return data ? data.signedUrl : null;
   };
+  store.backups = async () => {
+    const rows = must(await sb.from("progress_history").select("day,rev").eq("user_id", ME.id).order("day", { ascending: false }).limit(60));
+    return rows.map((r) => ({ id: r.day, day: r.day, rev: r.rev }));
+  };
+  store.backupDoc = async (day) => {
+    const row = must(await sb.from("progress_history").select("doc,rev").eq("user_id", ME.id).eq("day", day).single());
+    return { ...(row.doc || {}), rev: row.rev };
+  };
 }
 
 // ---------- Nộp bài cho giáo viên (hiện dưới mỗi bài viết / câu dịch) ----------
@@ -707,11 +715,152 @@ route(/^admin$/, async () => {
           h("button", { class: "btn", onclick: (e) => syncContent(e.target, log, true) }, "Đưa cả âm thanh và ảnh lên (chỉ tệp mới)"))
           : h("div", { class: "sub" }, "Để nạp nội dung, mở app từ máy có dữ liệu bài học (node server.js) với địa chỉ có ?online=1."),
         log));
+
+    // --- Sao lưu toàn bộ dữ liệu Supabase (tài khoản, lớp, tiến độ, bài nộp, bài chữa, lời nhắc, bài học).
+    const incHist = h("input", { type: "checkbox", checked: true });
+    const incLessons = h("input", { type: "checkbox", checked: true });
+    const bkOut = h("div", { style: "margin-top:10px" });
+    const inspectBox = h("div", { style: "margin-top:10px" });
+    const inspectInput = h("input", {
+      type: "file",
+      accept: ".json,application/json",
+      style: "display:block;margin-top:8px",
+      onchange: async (e) => {
+        inspectBox.replaceChildren();
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        try {
+          const raw = JSON.parse(await file.text());
+          if (!raw || raw.format !== "hsk5-supabase-backup" || !raw.tables || typeof raw.tables !== "object") {
+            return say(inspectBox, "Tệp này không phải bản sao lưu toàn bộ Supabase của Ôn HSK5.", true);
+          }
+          const t = raw.tables;
+          const profById = Object.fromEntries((t.profiles || []).map((p) => [p.id, p]));
+          const summary = Object.entries(t)
+            .filter(([, rows]) => Array.isArray(rows))
+            .map(([k, rows]) => `${k}: ${rows.length}`)
+            .join(" · ");
+          const progRows = Array.isArray(t.progress) ? t.progress : [];
+          inspectBox.replaceChildren(
+            h("div", { class: "fb" },
+              h("div", {}, h("b", {}, file.name), ` (${fmtSize(file.size)})`),
+              raw.exportedAt ? h("div", { class: "sub" }, `Sao lưu lúc: ${fmtTime(new Date(raw.exportedAt).getTime())}` + (raw.exportedBy ? ` · bởi ${raw.exportedBy}` : "")) : null,
+              h("div", { class: "sub", style: "margin-top:4px" }, summary),
+              progRows.length ? h("details", { style: "margin-top:8px" },
+                h("summary", { class: "sub" }, `Trích xuất tiến độ từng học viên (${progRows.length})`),
+                h("div", { class: "wrap", style: "margin-top:6px" }, h("table", { class: "cmp" },
+                  h("tr", {}, h("th", {}, "Tài khoản"), h("th", {}, "Tiến độ"), h("th", {}, "Tải riêng")),
+                  progRows.map((r) => {
+                    const p = profById[r.user_id];
+                    const label = p ? (p.full_name ? `${p.full_name} (${p.email})` : p.email) : r.user_id;
+                    const slug = (p && p.email ? p.email.split("@")[0] : r.user_id.slice(0, 8)).replace(/[^a-zA-Z0-9._-]/g, "_");
+                    return h("tr", {},
+                      h("td", {}, label),
+                      h("td", { class: "sub" }, progressSummaryText(r.doc || {})),
+                      h("td", {}, h("button", { class: "btn", onclick: () => {
+                        const day = (raw.exportedAt || new Date().toISOString()).slice(0, 10);
+                        downloadJson(`hsk5-backup-${slug}-${day}.json`, buildProgressBackup(r.doc || {}, {
+                          account: p ? p.email : null,
+                          extractedFromSupabaseBackup: raw.exportedAt || null,
+                        }));
+                      } }, "Tải .json")));
+                  })))) : null));
+        } catch (err) {
+          say(inspectBox, "Không đọc được tệp sao lưu: " + (err.message || err), true);
+        }
+      },
+    });
+
+    add(h("h2", {}, "Sao lưu cơ sở dữ liệu Supabase"),
+      h("div", { class: "card" },
+        h("div", { class: "sub" }, "Tải toàn bộ dữ liệu trong Supabase (hồ sơ, lớp học, thành viên, tiến độ học, bài viết đã nộp, bài đã chữa, lời mời, lời nhắc và đánh giá bài tập) thành một tệp JSON để lưu trữ ngoại tuyến."),
+        h("div", { class: "row", style: "margin-top:10px" },
+          h("label", {}, incHist, " Bao gồm lịch sử tiến độ theo ngày (progress_history)"),
+          h("label", {}, incLessons, " Bao gồm nội dung bài học (lessons)")),
+        h("div", { class: "row", style: "margin-top:12px" },
+          h("button", { class: "btn pri", onclick: (e) => backupSupabaseAll(e.target, bkOut, { includeHistory: incHist.checked, includeLessons: incLessons.checked }) }, "Tải bản sao lưu toàn bộ (.json)")),
+        bkOut,
+        h("hr", { style: "border:0;border-top:1px solid var(--line);margin:14px 0" }),
+        h("div", {}, h("b", {}, "Kiểm tra tệp sao lưu & trích xuất tiến độ cá nhân")),
+        h("div", { class: "sub" }, "Mở lại tệp sao lưu Supabase đã tải để kiểm tra số bản ghi hoặc tải riêng tiến độ của một học viên (dùng để khôi phục ở mục Sao lưu)."),
+        inspectInput,
+        inspectBox));
   } catch (e) {
     console.error(e);
     view.replaceChildren(h("h1", {}, "Quản trị"), h("div", { class: "card" }, "Không tải được: " + (e.message || e)));
   }
 });
+
+// Tải toàn bộ một bảng Supabase theo từng trang 1000 dòng để không bị cắt bớt dữ liệu.
+async function fetchAllRows(table, optional = false) {
+  const rows = [];
+  const step = 1000;
+  for (let from = 0; ; from += step) {
+    const { data, error } = await sb.from(table).select("*").range(from, from + step - 1);
+    if (error) {
+      // Bảng tùy chọn (từ các tệp migration bổ sung) chưa được tạo thì bỏ qua nhẹ nhàng.
+      if (optional && (/does not exist|schema cache|42P01|PGRST205/i.test(error.message || "") || error.code === "42P01" || error.code === "PGRST205")) {
+        return null;
+      }
+      throw new Error(`Bảng ${table}: ${error.message || error}`);
+    }
+    if (!data || !data.length) break;
+    rows.push(...data);
+    if (data.length < step) break;
+  }
+  return rows;
+}
+
+async function backupSupabaseAll(btn, out, { includeHistory = true, includeLessons = true } = {}) {
+  btn.disabled = true;
+  const plan = [
+    ["profiles", false],
+    ["classes", false],
+    ["class_members", false],
+    ["progress", false],
+    ["submissions", false],
+    ["reviews", false],
+    ["invites", true],
+    ["notes", true],
+    ["exercise_reviews", true],
+  ];
+  if (includeHistory) plan.push(["progress_history", false]);
+  if (includeLessons) plan.push(["lessons", false]);
+
+  const tables = {};
+  const counts = {};
+  const skipped = [];
+  try {
+    for (let i = 0; i < plan.length; i++) {
+      const [name, optional] = plan[i];
+      out.replaceChildren(h("div", { class: "sub" }, `Đang tải bảng ${name} (${i + 1}/${plan.length})…`));
+      const rows = await fetchAllRows(name, optional);
+      if (rows === null) { skipped.push(name); continue; }
+      tables[name] = rows;
+      counts[name] = rows.length;
+    }
+    const now = new Date();
+    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const filename = `hsk5-supabase-backup-${stamp}.json`;
+    const payload = {
+      format: "hsk5-supabase-backup",
+      version: 1,
+      exportedAt: now.toISOString(),
+      exportedBy: ME.email,
+      supabaseUrl: (window.HSK_CONFIG && window.HSK_CONFIG.supabaseUrl) || null,
+      counts,
+      skipped,
+      tables,
+    };
+    const size = downloadJson(filename, payload);
+    const totalRows = Object.values(counts).reduce((a, b) => a + b, 0);
+    const details = Object.entries(counts).map(([k, n]) => `${k}: ${n}`).join(" · ");
+    say(out, `Đã tải ${filename} (${fmtSize(size)}, tổng ${totalRows} bản ghi). ${details}` + (skipped.length ? ` (Bỏ qua bảng chưa cài: ${skipped.join(", ")})` : ""));
+  } catch (err) {
+    say(out, "Sao lưu thất bại: " + (err.message || err), true);
+  }
+  btn.disabled = false;
+}
 
 // Đọc bài học và âm thanh từ máy chủ chạy trên máy này rồi ghi lên Supabase.
 // Phiên đăng nhập gửi kèm khi xin tệp đọc của giọng Edge (hàm api/tts.js chỉ phục vụ người đã đăng nhập).

@@ -71,6 +71,15 @@ const store = {
     })));
   },
   async url(path) { return "/" + path; },
+  async backups() {
+    const res = await fetch("/api/backups");
+    return res.ok ? res.json() : [];
+  },
+  async backupDoc(id) {
+    const res = await fetch(`/api/backups/${encodeURIComponent(id)}`);
+    if (!res.ok) throw new Error("Không đọc được bản lưu");
+    return res.json();
+  },
 };
 // Đường dẫn phát âm thanh; bản online phải xin đường dẫn tạm nên kết quả được nhớ lại.
 const urlCache = {};
@@ -1244,6 +1253,198 @@ route(/^history$/, () => {
         h("div", { class: "sub" }, w.it.prompt || w.it.q), h("div", { class: "zh" }, w.a.v)));
     }
   }
+});
+
+// ---------- Sao lưu và khôi phục tiến độ cá nhân ----------
+function downloadJson(filename, data) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = h("a", { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return blob.size;
+}
+function fmtSize(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1048576).toFixed(2)} MB`;
+}
+function progressPayload(doc) {
+  const { rev, dirty, ...rest } = normalize(doc);
+  return rest;
+}
+function buildProgressBackup(doc, extra = {}) {
+  return {
+    format: "hsk5-progress-backup",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    source: typeof ONLINE !== "undefined" && ONLINE ? "online" : "local",
+    account: typeof ME !== "undefined" && ME ? ME.email : null,
+    ...extra,
+    progress: progressPayload(doc),
+  };
+}
+function parseProgressBackup(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Tệp không phải định dạng JSON hợp lệ.");
+  let doc = null, meta = {};
+  if (raw.format === "hsk5-progress-backup" && raw.progress && typeof raw.progress === "object") {
+    doc = raw.progress;
+    meta = { exportedAt: raw.exportedAt, account: raw.account, source: raw.source };
+  } else if ("cards" in raw || "answers" in raw || "saved" in raw || "log" in raw || "settings" in raw) {
+    doc = raw;
+  } else {
+    throw new Error("Tệp không phải bản sao lưu tiến độ Ôn HSK5.");
+  }
+  if (doc.cards && (typeof doc.cards !== "object" || Array.isArray(doc.cards))) throw new Error("Dữ liệu thẻ từ không hợp lệ.");
+  if (doc.answers && (typeof doc.answers !== "object" || Array.isArray(doc.answers))) throw new Error("Dữ liệu bài tập không hợp lệ.");
+  if (doc.saved && (typeof doc.saved !== "object" || Array.isArray(doc.saved))) throw new Error("Dữ liệu sổ từ không hợp lệ.");
+  if (doc.log && !Array.isArray(doc.log)) throw new Error("Dữ liệu nhật ký không hợp lệ.");
+  return { doc: normalize(doc), meta };
+}
+function progressSummaryText(doc) {
+  const d = normalize(doc);
+  const parts = [
+    `${Object.keys(d.cards).length} thẻ từ`,
+    `${Object.keys(d.answers).length} câu bài tập`,
+    `${Object.keys(d.saved).length} từ trong sổ từ`,
+    `${d.log.length} lượt hoạt động`,
+  ];
+  const gCount = Object.keys(d.gcards || {}).length;
+  if (gCount) parts.push(`${gCount} cấu trúc`);
+  if (d.tests && d.tests.length) parts.push(`${d.tests.length} bài đánh giá`);
+  return parts.join(" · ");
+}
+function applyRestore(importedDoc, mode) {
+  // Lưu nhanh trạng thái trước khi khôi phục vào trình duyệt phòng khi cần hoàn tác.
+  try { localStorage.setItem("hsk5-pre-restore-backup", JSON.stringify(buildProgressBackup(P))); } catch {}
+  const rev = P.rev || 0;
+  P = mode === "replace" ? normalize(importedDoc) : merge(normalize(importedDoc), P);
+  P.rev = rev;
+  backfillRelearn();
+  if (typeof backfillWrong === "function") backfillWrong();
+  save();
+}
+
+route(/^backup$/, () => {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const exportOut = h("div", { class: "sub", style: "margin-top:8px" });
+  const importOut = h("div", { style: "margin-top:8px" });
+  const preview = h("div", { style: "margin-top:10px" });
+  const snapBox = h("div", { class: "sub" }, "Đang tải danh sách bản lưu tự động…");
+
+  const showMsg = (el, text, bad) => el.replaceChildren(h("div", { class: "fb " + (bad ? "bad" : "ok") }, text));
+
+  const fileInput = h("input", {
+    type: "file",
+    accept: ".json,application/json",
+    style: "display:block;margin-top:10px",
+    onchange: async (e) => {
+      preview.replaceChildren();
+      importOut.replaceChildren();
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const raw = JSON.parse(await file.text());
+        const { doc, meta } = parseProgressBackup(raw);
+        const info = [
+          h("div", {}, h("b", {}, file.name), ` (${fmtSize(file.size)})`),
+          meta.exportedAt ? h("div", { class: "sub" }, `Thời điểm sao lưu: ${fmtTime(new Date(meta.exportedAt).getTime())}` + (meta.account ? ` · ${meta.account}` : "")) : null,
+          h("div", { class: "sub", style: "margin-top:4px" }, `Nội dung tệp: ${progressSummaryText(doc)}`),
+          h("div", { class: "row", style: "margin-top:10px" },
+            h("button", { class: "btn pri", onclick: () => {
+              applyRestore(doc, "merge");
+              showMsg(importOut, "Đã gộp bản sao lưu vào tiến độ hiện tại và đang đồng bộ.");
+              setTimeout(render, 800);
+            } }, "Gộp với dữ liệu hiện tại"),
+            h("button", { class: "btn", onclick: () => {
+              if (!confirm("Thay thế toàn bộ tiến độ hiện tại bằng nội dung tệp này? Tiến độ mới hơn hiện có sẽ bị ghi đè.")) return;
+              applyRestore(doc, "replace");
+              showMsg(importOut, "Đã khôi phục (ghi đè) toàn bộ tiến độ từ tệp sao lưu và đang đồng bộ.");
+              setTimeout(render, 800);
+            } }, "Ghi đè toàn bộ dữ liệu")),
+        ];
+        preview.replaceChildren(h("div", { class: "fb" }, info));
+      } catch (err) {
+        showMsg(importOut, "Không đọc được tệp sao lưu: " + (err.message || err), true);
+      }
+    },
+  });
+
+  add(
+    h("h1", {}, "Sao lưu và khôi phục"),
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top:0" }, "Tải bản sao lưu tiến độ"),
+      h("div", { class: "sub" }, "Lưu toàn bộ thẻ từ, bài tập đã làm, sổ từ, cấu trúc, điểm đánh giá và cài đặt cá nhân thành một tệp JSON trên thiết bị."),
+      h("div", { style: "margin-top:8px" }, h("b", {}, "Dữ liệu hiện tại: "), progressSummaryText(P)),
+      h("div", { class: "row", style: "margin-top:12px" },
+        h("button", { class: "btn pri", onclick: () => {
+          const name = `hsk5-backup-${todayStr}.json`;
+          const size = downloadJson(name, buildProgressBackup(P));
+          exportOut.textContent = `Đã tải tệp ${name} (${fmtSize(size)}).`;
+        } }, "Tải tệp sao lưu (.json)")),
+      exportOut),
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top:0" }, "Khôi phục từ tệp sao lưu"),
+      h("div", { class: "sub" }, "Chọn tệp sao lưu (.json) đã tải trước đó (hỗ trợ cả tệp xuất từ đây lẫn tệp progress.json ở bản chạy trên máy). Nên chọn “Gộp” để không mất tiến độ mới học."),
+      fileInput,
+      preview,
+      importOut),
+    h("div", { class: "card" },
+      h("h2", { style: "margin-top:0" }, "Bản lưu tự động theo ngày"),
+      h("div", { class: "sub", style: "margin-bottom:10px" }, "Mỗi ngày trước lần thay đổi đầu tiên, hệ thống tự giữ lại một bản sao tiến độ để khôi phục khi cần."),
+      snapBox)
+  );
+
+  store.backups().then((list) => {
+    if (!list || !list.length) {
+      snapBox.textContent = "Chưa có bản lưu tự động theo ngày nào.";
+      return;
+    }
+    const snapOut = h("div", { style: "margin-top:8px" });
+    snapBox.replaceChildren(
+      h("div", { class: "wrap" }, h("table", { class: "cmp" },
+        h("tr", {}, h("th", {}, "Ngày"), h("th", {}, "Thông tin"), h("th", {}, "Thao tác")),
+        list.map((b) => h("tr", {},
+          h("td", {}, b.day),
+          h("td", { class: "sub" }, b.size ? fmtSize(b.size) : (b.rev != null ? `phiên bản #${b.rev}` : "")),
+          h("td", {}, h("div", { class: "row" },
+            h("button", { class: "btn", onclick: async (e) => {
+              e.target.disabled = true;
+              try {
+                const doc = await store.backupDoc(b.id);
+                const name = `hsk5-backup-${b.day}.json`;
+                const size = downloadJson(name, buildProgressBackup(doc, { snapshotDay: b.day }));
+                showMsg(snapOut, `Đã tải bản lưu ngày ${b.day} (${fmtSize(size)}).`);
+              } catch (err) { showMsg(snapOut, err.message || String(err), true); }
+              e.target.disabled = false;
+            } }, "Tải về"),
+            h("button", { class: "btn", onclick: async (e) => {
+              e.target.disabled = true;
+              try {
+                const doc = await store.backupDoc(b.id);
+                applyRestore(doc, "merge");
+                showMsg(snapOut, `Đã gộp bản lưu ngày ${b.day} vào tiến độ hiện tại.`);
+                setTimeout(render, 800);
+              } catch (err) { showMsg(snapOut, err.message || String(err), true); }
+              e.target.disabled = false;
+            } }, "Gộp"),
+            h("button", { class: "btn", onclick: async (e) => {
+              if (!confirm(`Khôi phục (ghi đè) tiến độ về bản lưu ngày ${b.day}? Dữ liệu học sau thời điểm đó sẽ bị thay thế.`)) return;
+              e.target.disabled = true;
+              try {
+                const doc = await store.backupDoc(b.id);
+                applyRestore(doc, "replace");
+                showMsg(snapOut, `Đã khôi phục tiến độ về bản lưu ngày ${b.day}.`);
+                setTimeout(render, 800);
+              } catch (err) { showMsg(snapOut, err.message || String(err), true); }
+              e.target.disabled = false;
+            } }, "Khôi phục"))))))),
+      snapOut);
+  }).catch(() => {
+    snapBox.textContent = "Không tải được danh sách bản lưu tự động.";
+  });
 });
 
 // ---------- Khởi động ----------

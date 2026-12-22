@@ -38,6 +38,25 @@ function writeProgress(doc) {
   fs.renameSync(tmp, PROGRESS);
 }
 
+const BACKUP_DIR = path.join(USER_DIR, "backup");
+const BACKUP_FILE = /^progress-(\d{4}-\d{2}-\d{2})\.json$/;
+function listBackups() {
+  try {
+    return fs.readdirSync(BACKUP_DIR)
+      .filter((f) => BACKUP_FILE.test(f))
+      .sort()
+      .reverse()
+      .map((f) => {
+        const st = fs.statSync(path.join(BACKUP_DIR, f));
+        return { id: f, day: f.match(BACKUP_FILE)[1], size: st.size };
+      });
+  } catch { return []; }
+}
+function readBackup(name) {
+  if (!BACKUP_FILE.test(name)) return null;
+  try { return JSON.parse(fs.readFileSync(path.join(BACKUP_DIR, name), "utf8")); } catch { return null; }
+}
+
 function listLessons() {
   const dir = path.join(ROOT, "data", "lessons");
   return fs.readdirSync(dir).filter((f) => /^\d+\.json$/.test(f)).sort().map((f) => {
@@ -115,6 +134,12 @@ http.createServer((req, res) => {
     return;
   }
   if (pathname === "/api/tts-files") return send(res, 200, listTts());
+  if (pathname === "/api/backups" && req.method === "GET") return send(res, 200, listBackups());
+  const bk = pathname.match(/^\/api\/backups\/([^/]+)$/);
+  if (bk && req.method === "GET") {
+    const doc = readBackup(bk[1]);
+    return doc ? send(res, 200, doc) : send(res, 404, { error: "not found" });
+  }
   if (pathname === "/api/progress" && req.method === "GET") return send(res, 200, readProgress());
   if (pathname === "/api/progress" && req.method === "PUT") {
     let body = "";
