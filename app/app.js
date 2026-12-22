@@ -170,7 +170,7 @@ async function loadLessons() {
 }
 function savedItems() {
   return Object.entries(P.saved).filter(([, s]) => !s.del)
-    .map(([w, s]) => ({ id: `s:${w}`, lesson: s.lesson, hanzi: w, pinyin: s.p, pos: "", vi: s.vi, emoji: "", img: "" }));
+    .map(([w, s]) => ({ id: `s:${w}`, lesson: s.lesson, hanzi: w, pinyin: s.p, pos: "", vi: s.vi, emoji: "", img: "", ex: [] }));
 }
 const allItems = () => LESSONS.flatMap((l) => l.items).concat(savedItems());
 
@@ -419,7 +419,7 @@ route(/^$/, () => {
 
 // ---------- Trang bài học ----------
 const TABS = [["words", "Từ mới"], ["text", "Bài khóa"], ["grammar", "Cấu trúc"], ["ex", "Bài tập"]];
-const MODES = [["flash", "Thẻ lật"], ["vi", "Chữ → nghĩa"], ["han", "Nghĩa → chữ"], ["listen", "Nghe chọn từ"], ["pic", "Nhìn hình đoán từ"], ["cloze", "Điền từ vào câu"], ["dict", "Nghe chép câu"], ["type", "Gõ chữ Hán"], ["write", "Tập viết"]];
+const MODES = [["flash", "Thẻ lật"], ["auto", "Thẻ lật tự động"], ["vi", "Chữ → nghĩa"], ["han", "Nghĩa → chữ"], ["listen", "Nghe chọn từ"], ["pic", "Nhìn hình đoán từ"], ["cloze", "Điền từ vào câu"], ["dict", "Nghe chép câu"], ["type", "Gõ chữ Hán"], ["write", "Tập viết"]];
 
 route(/^lesson\/(\d+)\/(\w+)$/, (id, tab) => {
   const l = lessonById(id);
@@ -975,6 +975,7 @@ const history = (a) => !a.hist || !a.hist.length ? null : h("details", { style: 
   a.hist.map((v) => h("div", { class: "fb" }, h("span", { class: "sub" }, fmtTime(v.t) + " · "), h("span", { class: "zh" }, v.v))));
 
 // ---------- Phiên ôn từ ----------
+let autoPos = {};               // từ đang xem của thẻ lật tự động
 route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
   let pool, queue, back;
   if (scope === "due") { pool = allItems(); queue = [...dueItems(), ...newItemsToday()]; back = "#/"; }
@@ -986,7 +987,7 @@ route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
     if (!l) return go("#/");
     pool = l.items; back = `#/lesson/${l.id}/words`;
     const t = dayNum(), rank = (i) => { const c = P.cards[i.id]; return !c ? 1 : c.due <= t ? 0 : 2; };
-    queue = mode === "flash" ? [...pool].sort((a, b) => rank(a) - rank(b)) : shuffle(pool);
+    queue = mode === "flash" ? [...pool].sort((a, b) => rank(a) - rank(b)) : mode === "auto" ? [...pool] : shuffle(pool);
   }
   if (mode === "pic") queue = queue.filter((i) => i.img || i.emoji);
   // Điền từ vào câu: chỉ những từ có câu ví dụ chứa đúng từ đó.
@@ -1046,6 +1047,7 @@ route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
   }
   function next() {
     if (!queue.length) return finish();
+    if (mode === "auto") return autoplay();
     const it = queue[0];
     if (mix) mode = pickMode(it);
     (mode === "flash" ? flash : mode === "dict" ? dictation : quiz)(it);
@@ -1087,6 +1089,92 @@ route(/^study\/(\w+)\/(\w+)$/, (scope, mode) => {
     document.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); typed == null ? submit() : done(it, score()); } };
     draw();
     speak(zh);
+  }
+  // Thẻ lật tự động: tự đọc, tự lật, tự sang từ kế tiếp theo số giây đã chọn. Chỉ để xem và nghe nên không tính vào lịch ôn.
+  function autoplay() {
+    const o = P.settings.auto = { sec: 3, front: "han", ex: true, loop: false, ...P.settings.auto };
+    // Trang có thể vẽ lại giữa chừng (đồng bộ từ máy khác), nên nhớ từ đang xem để chạy tiếp.
+    let i = Math.max(0, autoPos.scope === scope ? queue.findIndex((x) => x.id === autoPos.id) : 0);
+    let open = false, paused = false, run = 0, lock = null;
+    const it = () => queue[i];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const keepAwake = async (on) => {
+      try {
+        if (on && !(lock && !lock.released) && navigator.wakeLock) { lock = await navigator.wakeLock.request("screen"); if (paused || !stage.isConnected) lock.release(); }
+        else if (!on && lock) lock.release();
+      } catch {}
+    };
+    const quiet = () => { ++speakSeq; player.pause(); if ("speechSynthesis" in window) speechSynthesis.cancel(); };
+    // Mỗi lần dừng hoặc chuyển thẻ thì tăng run; vòng cũ thấy số đã đổi sẽ tự thoát.
+    async function play() {
+      const me = ++run, alive = () => me === run && !paused && stage.isConnected;
+      const heard = async (say) => {
+        await say();
+        for (let n = 0; n < 150 && alive() && ((!player.paused && !player.ended) || ("speechSynthesis" in window && speechSynthesis.speaking)); n++) await sleep(100);
+      };
+      keepAwake(true);
+      while (alive()) {
+        if (!open) {
+          if (o.front === "han") await heard(() => pronounce(it()));
+          await sleep(o.sec * 1000);
+          if (!alive()) return;
+          open = true; draw();
+          if (o.front === "vi") await heard(() => pronounce(it()));
+        }
+        if (o.ex && it().ex.length) { await sleep(600); if (!alive()) return; await heard(() => speak(it().ex[0][0])); }
+        await sleep(o.sec * 1000);
+        if (!alive()) return;
+        if (i + 1 >= queue.length && !o.loop) return end();
+        i = (i + 1) % queue.length; open = false; draw();
+      }
+    }
+    const move = (d) => { quiet(); i = (i + d + queue.length) % queue.length; open = false; draw(); if (!paused) play(); };
+    const toggle = () => { paused = !paused; if (paused) { run++; quiet(); keepAwake(false); } draw(); if (!paused) play(); };
+    const flip = () => { open = !open; draw(); if (!paused) { quiet(); play(); } };
+    function end() {
+      run++; keepAwake(false); autoPos = {}; document.onkeydown = null;
+      stage.replaceChildren(h("div", { class: "card", style: "text-align:center" }, h("h1", {}, `Đã xem hết ${queue.length} từ`),
+        h("div", { class: "row", style: "justify-content:center" },
+          h("button", { class: "btn pri", onclick: render }, "Xem lại từ đầu"),
+          h("button", { class: "btn", onclick: () => go(`#/study/${scope}/vi`) }, "Kiểm tra: Chữ → nghĩa"),
+          h("button", { class: "btn", onclick: () => go(back) }, "Quay lại"))));
+    }
+    const option = (label, key, list) => h("label", {}, label + " ", h("select", { onchange: (e) => {
+      o[key] = typeof o[key] === "number" ? Number(e.target.value) : typeof o[key] === "boolean" ? e.target.value === "true" : e.target.value;
+      save(); if (key === "front") open = false; draw(); if (!paused) { quiet(); play(); } } },
+      list.map(([v, t]) => h("option", { value: String(v), selected: o[key] === v }, t))));
+    function draw() {
+      const x = it(), again = P.relearn && P.relearn[x.id] && !P.relearn[x.id].done;
+      autoPos = { scope, id: x.id };
+      const han = h("div", { class: "big" }, x.hanzi), vi = h("div", { class: "vi" }, x.emoji ? x.emoji + " " : "", x.vi);
+      const front = o.front === "han";
+      stage.replaceChildren(
+        h("div", { class: "row sub", style: "justify-content:space-between" }, h("span", {}, name()), h("span", {}, `${i + 1}/${queue.length}`)),
+        h("div", { class: "card flash auto", onclick: flip },
+          open || front ? han : vi,
+          open ? [h("div", { class: "py" }, x.pinyin), vi, x.pos ? h("span", { class: "tag" }, x.pos) : null, exampleView(x, 1)] : null),
+        h("div", { class: "autobar" },
+          h("button", { class: "btn", title: "Từ trước", onclick: () => move(-1) }, "‹ Trước"),
+          h("button", { class: "btn pri", onclick: toggle }, paused ? "Chạy tiếp" : "Tạm dừng"),
+          h("button", { class: "btn", title: "Từ sau", onclick: () => move(1) }, "Sau ›")),
+        h("div", { class: "row", style: "justify-content:center;margin-top:10px" },
+          h("button", { class: "btn" + (again ? " on" : ""), disabled: !!again, onclick: () => { trackRelearn(x.id, false); save(); draw(); } }, again ? "Đã có trong danh sách học lại" : "Chưa nhớ, thêm vào học lại")),
+        h("div", { class: "row sub", style: "justify-content:center;margin-top:14px" },
+          option("Mỗi mặt", "sec", [1, 2, 3, 5, 8].map((n) => [n, `${n} giây`])),
+          option("Mặt trước", "front", [["han", "chữ Hán"], ["vi", "nghĩa Việt"]]),
+          option("Đọc câu ví dụ", "ex", [[true, "có"], [false, "không"]]),
+          option("Hết danh sách", "loop", [[false, "dừng"], [true, "lặp lại"]])),
+        h("div", { class: "sub", style: "text-align:center;margin-top:10px" }, "Chế độ này chỉ để xem và nghe, không thay đổi lịch ôn."));
+    }
+    // Rời trang thì tắt tiếng và cho màn hình ngủ lại.
+    window.addEventListener("hashchange", () => { run++; quiet(); keepAwake(false); }, { once: true });
+    document.onkeydown = (e) => {
+      if (e.target.closest && e.target.closest("select, input, button, a")) return;
+      if (e.key === " ") { e.preventDefault(); toggle(); }
+      else if (e.key === "ArrowRight") move(1);
+      else if (e.key === "ArrowLeft") move(-1);
+    };
+    draw(); play();
   }
   function flash(it) {
     let open = false;
@@ -1179,6 +1267,7 @@ route(/^saved$/, () => {
     h("div", { class: "sub" }, `Từ nào bạn quên hoặc làm sai sẽ tự vào đây. Nhớ đúng ${RELEARN_GOAL} lần liên tiếp thì từ đó tự rời danh sách.`),
     again.length ? [h("div", { class: "row", style: "margin:12px 0" },
         h("button", { class: "btn pri", onclick: () => go("#/study/relearn/flash") }, "Học lại bằng thẻ lật"),
+        h("button", { class: "btn", onclick: () => go("#/study/relearn/auto") }, "Thẻ lật tự động"),
         h("button", { class: "btn", onclick: () => go("#/study/relearn/vi") }, "Chữ → nghĩa"),
         h("button", { class: "btn", onclick: () => go("#/study/relearn/han") }, "Nghĩa → chữ"),
         h("button", { class: "btn", onclick: () => go("#/study/relearn/listen") }, "Nghe chọn từ")),
@@ -1196,6 +1285,7 @@ route(/^saved$/, () => {
     h("div", { class: "sub" }, "Những từ bạn lưu khi đọc bài khóa. Chúng cũng được đưa vào lịch ôn hằng ngày."),
     items.length ? h("div", { class: "row", style: "margin:12px 0" },
       h("button", { class: "btn pri", onclick: () => go("#/study/saved/flash") }, "Thẻ lật"),
+      h("button", { class: "btn", onclick: () => go("#/study/saved/auto") }, "Thẻ lật tự động"),
       h("button", { class: "btn", disabled: items.length < 4, onclick: () => go("#/study/saved/vi") }, "Chữ → nghĩa"),
       h("button", { class: "btn", disabled: items.length < 4, onclick: () => go("#/study/saved/han") }, "Nghĩa → chữ"),
       h("button", { class: "btn", disabled: items.length < 6, onclick: () => go("#/game/saved") }, "🎮 Ghép cặp")) : null,

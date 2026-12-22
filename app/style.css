@@ -257,3 +257,5 @@ table.cmp.zh td { font-size: 18px; } .drillhead { margin: 4px 0 8px; padding-top
 .wtop .num { flex: none; width: 24px; text-align: right; color: var(--mute); font-size: 13px; font-variant-numeric: tabular-nums; }
 /* Dòng nghĩa thẳng hàng với chữ Hán: chấm 9px + khoảng 10px + số 24px + khoảng 10px. */
 .word .wmean { margin-left: 53px; } .word.nodot .wmean { margin-left: 34px; }
+/* Thẻ lật tự động: chiều cao cố định để nút không nhảy mỗi lần lật */
+.flash.auto { min-height: 340px; } .autobar { display: grid; grid-template-columns: 1fr 1.4fr 1fr; gap: 8px; } .autobar .btn { min-height: 52px; }
